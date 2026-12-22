@@ -1,685 +1,302 @@
-//Include Libraries
-#include "Adafruit_Fingerprint.h" //fingerprint library header file
-#include<EEPROM.h> //command for storing data
- #include <Adafruit_I2CDevice.h>
-#include<LiquidCrystal.h> //lcd header file
-//onst int rs = 12, en = 11, d4 = 7, d5 = 6, d6 = 5, d7 = 4;
-const int rs = 8, en = 9, d4 = 10, d5 = 11, d6 = 12, d7 = 13;
-LiquidCrystal lcd(rs, en, d4, d5, d6, d7);
+// Fingerprint attendance system
+//
+// An R305 fingerprint sensor identifies a user, and the Arduino stores the
+// time and date of each attendance in EEPROM, using a DS3231 real-time clock.
+// A 16x2 LCD shows the time and status, and four buttons are used to enroll
+// and delete fingerprints.
+//
+// Hold REGISTER while powering on: print all attendance records to the
+//   Serial Monitor (9600 baud).
+// Hold DELETE while powering on: erase all attendance records.
+
+#include <Adafruit_Fingerprint.h>
+#include <EEPROM.h>
+#include <LiquidCrystal.h>
+#include <RTClib.h>
 #include <SoftwareSerial.h>
-SoftwareSerial fingerPrint(2, 3); //for tx/rx communication between arduino & r305 fingerprint sensor
- 
 #include <Wire.h>
-#include "RTClib.h" //library file for DS3231 RTC Module
-// #include "ds3231.h"
+
+// LCD (4-bit mode)
+const int LCD_RS = 8, LCD_EN = 9, LCD_D4 = 10, LCD_D5 = 11, LCD_D6 = 12, LCD_D7 = 13;
+LiquidCrystal lcd(LCD_RS, LCD_EN, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+
+// Fingerprint sensor on software serial: D2 <- sensor TX, D3 -> sensor RX
+SoftwareSerial fingerSerial(2, 3);
+Adafruit_Fingerprint finger(&fingerSerial);
+
+// DS3231 on the I2C pins (A4 SDA, A5 SCL)
 RTC_DS3231 rtc;
- 
-uint8_t id;
-Adafruit_Fingerprint finger = Adafruit_Fingerprint(&fingerPrint);
- 
-#define register_back 14
-#define delete_ok 15
-#define forward 16
-#define reverse 17
-#define match 5 //was 5
-#define indFinger 7 //was 7
-#define buzzer 5 //was 5
- 
-#define records 10 // 10 for 10 user
- 
-int user1,user2,user3,user4,user5,user6,user7,user8,user9,user10;
- 
+
+// Buttons (to GND, internal pull-ups) and outputs
+const int BTN_REGISTER = A0;  // enroll / back
+const int BTN_DELETE   = A1;  // delete / OK
+const int BTN_FORWARD  = A2;  // next ID
+const int BTN_REVERSE  = A3;  // previous ID
+const int BUZZER_PIN   = 5;
+const int READY_LED    = 7;   // on while waiting for a finger
+
+// EEPROM layout (1024 bytes on the Uno)
+//   0..979     attendance records: 10 users x 14 records x 7 bytes
+//   1000..1009 number of records stored for each user
+const int USERS            = 10;
+const int RECORDS_PER_USER = 14;
+const int RECORD_SIZE      = 7;   // hour, minute, second, day, month, year high, year low
+const int USER_BLOCK       = RECORDS_PER_USER * RECORD_SIZE;
+const int COUNT_BASE       = 1000;
+
 DateTime now;
- 
-void setup(){
+
+bool pressed(int pin) { return digitalRead(pin) == LOW; }
+
+void beep(int ms) {
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(ms);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+void showMessage(const char *line1, const char *line2 = "") {
+  lcd.clear();
+  lcd.print(line1);
+  lcd.setCursor(0, 1);
+  lcd.print(line2);
+}
+
+void print2(int value) {
+  if (value < 10) Serial.print('0');
+  Serial.print(value);
+}
+
+void lcdPrint2(int value) {
+  if (value < 10) lcd.print('0');
+  lcd.print(value);
+}
+
+int recordCount(int user) {
+  int count = EEPROM.read(COUNT_BASE + user - 1);
+  return count > RECORDS_PER_USER ? 0 : count;
+}
+
+void eraseRecords() {
+  for (int i = 0; i < USERS * USER_BLOCK; i++) EEPROM.update(i, 0xFF);
+  for (int i = 0; i < USERS; i++) EEPROM.update(COUNT_BASE + i, 0);
+}
+
+void downloadRecords() {
+  Serial.println(F("Attendance records"));
+  for (int user = 1; user <= USERS; user++) {
+    int count = recordCount(user);
+    Serial.print(F("User "));
+    Serial.print(user);
+    Serial.print(F(": "));
+    Serial.print(count);
+    Serial.println(F(" record(s)"));
+    for (int r = 0; r < count; r++) {
+      int a = (user - 1) * USER_BLOCK + r * RECORD_SIZE;
+      int year = (EEPROM.read(a + 5) << 8) | EEPROM.read(a + 6);
+      Serial.print(F("  "));
+      print2(EEPROM.read(a + 3)); Serial.print('/');
+      print2(EEPROM.read(a + 4)); Serial.print('/');
+      Serial.print(year);         Serial.print(' ');
+      print2(EEPROM.read(a));     Serial.print(':');
+      print2(EEPROM.read(a + 1)); Serial.print(':');
+      print2(EEPROM.read(a + 2));
+      Serial.println();
+    }
+  }
+}
+
+// Returns false if this user's records are full.
+bool saveAttendance(int user) {
+  if (user < 1 || user > USERS) return false;
+  int count = recordCount(user);
+  if (count >= RECORDS_PER_USER) return false;
+
+  int a = (user - 1) * USER_BLOCK + count * RECORD_SIZE;
+  EEPROM.update(a,     now.hour());
+  EEPROM.update(a + 1, now.minute());
+  EEPROM.update(a + 2, now.second());
+  EEPROM.update(a + 3, now.day());
+  EEPROM.update(a + 4, now.month());
+  EEPROM.update(a + 5, now.year() >> 8);
+  EEPROM.update(a + 6, now.year() & 0xFF);
+  EEPROM.update(COUNT_BASE + user - 1, count + 1);
+  return true;
+}
+
+// Lets the user pick an ID with FORWARD and REVERSE.
+// Returns the ID when DELETE (OK) is pressed, or 0 when REGISTER (back) is pressed.
+int chooseId(const char *title) {
+  int id = 1;
+  showMessage(title);
+  delay(500);
+  while (true) {
+    lcd.setCursor(0, 1);
+    lcd.print(id);
+    lcd.print("  ");
+    if (pressed(BTN_FORWARD)) {
+      id = id % USERS + 1;
+      delay(300);
+    } else if (pressed(BTN_REVERSE)) {
+      id = id == 1 ? USERS : id - 1;
+      delay(300);
+    } else if (pressed(BTN_DELETE)) {
+      delay(300);
+      return id;
+    } else if (pressed(BTN_REGISTER)) {
+      delay(300);
+      return 0;
+    }
+  }
+}
+
+bool captureImage(int slot) {
+  while (finger.getImage() != FINGERPRINT_OK) delay(50);
+  return finger.image2Tz(slot) == FINGERPRINT_OK;
+}
+
+void enrollFinger() {
+  int id = chooseId("Enroll ID:");
+  if (id == 0) return;
+
+  showMessage("Place finger");
+  if (!captureImage(1)) { showMessage("Read failed", "Try again"); delay(2000); return; }
+
+  showMessage("Remove finger");
+  delay(1500);
+  while (finger.getImage() != FINGERPRINT_NOFINGER) delay(50);
+
+  showMessage("Place same", "finger again");
+  if (!captureImage(2)) { showMessage("Read failed", "Try again"); delay(2000); return; }
+
+  if (finger.createModel() != FINGERPRINT_OK) {
+    showMessage("Prints did not", "match");
+  } else if (finger.storeModel(id) != FINGERPRINT_OK) {
+    showMessage("Could not store");
+  } else {
+    showMessage("Finger stored", "");
+    lcd.setCursor(0, 1);
+    lcd.print("ID ");
+    lcd.print(id);
+    beep(200);
+  }
+  delay(2000);
+}
+
+void deleteFinger() {
+  int id = chooseId("Delete ID:");
+  if (id == 0) return;
+
+  if (finger.deleteModel(id) == FINGERPRINT_OK) {
+    showMessage("Finger deleted");
+    beep(200);
+  } else {
+    showMessage("Delete failed", "Try again");
+  }
+  delay(2000);
+}
+
+// Returns the matched ID, or -1 if there is no finger or no match.
+int identifyFinger() {
+  if (finger.getImage() != FINGERPRINT_OK) return -1;
+  if (finger.image2Tz() != FINGERPRINT_OK) return -1;
+  if (finger.fingerFastSearch() != FINGERPRINT_OK) {
+    showMessage("Finger not found", "Try again");
+    delay(2000);
+    return -1;
+  }
+  return finger.fingerID;
+}
+
+void showClock() {
+  lcd.setCursor(0, 0);
+  lcd.print("Time: ");
+  lcdPrint2(now.hour());   lcd.print(':');
+  lcdPrint2(now.minute()); lcd.print(':');
+  lcdPrint2(now.second()); lcd.print("  ");
+  lcd.setCursor(0, 1);
+  lcd.print("Date: ");
+  lcdPrint2(now.day());   lcd.print('/');
+  lcdPrint2(now.month()); lcd.print('/');
+  lcd.print(now.year());
+}
+
+void setup() {
+  Serial.begin(9600);
+  lcd.begin(16, 2);
+
+  pinMode(BTN_REGISTER, INPUT_PULLUP);
+  pinMode(BTN_DELETE, INPUT_PULLUP);
+  pinMode(BTN_FORWARD, INPUT_PULLUP);
+  pinMode(BTN_REVERSE, INPUT_PULLUP);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(READY_LED, OUTPUT);
+
+  if (pressed(BTN_REGISTER)) {
+    showMessage("Sending records", "to serial");
+    beep(300);
+    downloadRecords();
+  }
+  if (pressed(BTN_DELETE)) {
+    showMessage("Erasing records");
+    eraseRecords();
+    beep(300);
     delay(1000);
-    lcd.begin(16,2);
-    Serial.begin(9600);
-    pinMode(register_back, INPUT_PULLUP);
-    pinMode(forward, INPUT_PULLUP);
-    pinMode(reverse, INPUT_PULLUP);
-    pinMode(delete_ok, INPUT_PULLUP);
-    pinMode(match, INPUT_PULLUP);
-    pinMode(buzzer, OUTPUT);
-    pinMode(indFinger, OUTPUT);
-    digitalWrite(buzzer, LOW);
-    if(digitalRead(register_back) == 0){
-        digitalWrite(buzzer, HIGH);
-        delay(500);
-        digitalWrite(buzzer, LOW);
-        lcd.clear();
-        lcd.print("Please wait !");
-        lcd.setCursor(0,1);
-        lcd.print("Downloding Data");
-        
-        Serial.println("Please wait");
-        Serial.println("Downloding Data..");
-        Serial.println();
-        
-        Serial.print("S.No. ");
-        for(int i=0;i<records;i++){
-            digitalWrite(buzzer, HIGH);
-            delay(500);
-            digitalWrite(buzzer, LOW);
-            Serial.print(" User ID");
-            Serial.print(i+1);
-            Serial.print(" ");
-        }
-        Serial.println();
-        int eepIndex=0;
-        for(int i=0;i<30;i++){
-            if(i+1<10)
-            Serial.print('0');
-            Serial.print(i+1);
-            Serial.print(" ");
-            eepIndex=(i*7);
-            download(eepIndex);
-            eepIndex=(i*7)+210;
-            download(eepIndex);
-            eepIndex=(i*7)+420;
-            download(eepIndex);
-            eepIndex=(i*7)+630;
-            download(eepIndex);
-            eepIndex=(i*7)+840;
-            download(eepIndex);
-            eepIndex=(i*7)+1050;
-            download(eepIndex);
-            eepIndex=(i*7)+1260;
-            download(eepIndex);
-            eepIndex=(i*7)+1470;
-            download(eepIndex);
-            eepIndex=(i*7)+1680;
-            download(eepIndex);
-            Serial.println();
-        }
+  }
+
+  showMessage("Fingerprint", "Attendance");
+  delay(2000);
+
+  finger.begin(57600);
+  if (!finger.verifyPassword()) {
+    showMessage("Sensor not found", "Check wiring");
+    while (true) {}
+  }
+
+  if (!rtc.begin()) {
+    showMessage("Clock not found", "Check wiring");
+    while (true) {}
+  }
+  if (rtc.lostPower()) {
+    // Set the clock to the time this sketch was compiled.
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+
+  lcd.clear();
+  beep(200);
+  digitalWrite(READY_LED, HIGH);
+}
+
+void loop() {
+  now = rtc.now();
+  showClock();
+
+  int id = identifyFinger();
+  if (id > 0) {
+    digitalWrite(READY_LED, LOW);
+    beep(100);
+    if (saveAttendance(id)) {
+      showMessage("Attendance saved", "");
+      lcd.setCursor(0, 1);
+      lcd.print("ID ");
+      lcd.print(id);
+    } else {
+      showMessage("Records full", "Download first");
     }
-    if(digitalRead(delete_ok) == 0)
-    {
-    lcd.clear();
-    lcd.print("Please Wait");
-    lcd.setCursor(0,1);
-    lcd.print("Reseting.....");
-    for(int i=1000;i<1005;i++)
-    EEPROM.write(i,0);
-    for(int i=0;i<841;i++)
-    EEPROM.write(i, 0xff);
-    lcd.clear();
-    lcd.print("System Reset");
-    delay(1000);
-    }
-    
-    lcd.clear();
-    lcd.print(" Fingerprint ");
-    lcd.setCursor(0,1);
-    lcd.print("Attendance System");
     delay(2000);
     lcd.clear();
-    
-    digitalWrite(buzzer, HIGH);
-    delay(500);
-    digitalWrite(buzzer, LOW);
-    for(int i=1000;i<1000+records;i++)
-    {
-    if(EEPROM.read(i) == 0xff)
-    EEPROM.write(i,0);
-    }
-    
-    finger.begin(57600);
-    Serial.begin(9600);
+    digitalWrite(READY_LED, HIGH);
+    return;
+  }
+
+  if (pressed(BTN_REGISTER)) {
+    while (pressed(BTN_REGISTER)) {}
+    enrollFinger();
     lcd.clear();
-    lcd.print("Finding Module..");
-    lcd.setCursor(0,1);
-    delay(2000);
-    if (finger.verifyPassword())
-    {
-    Serial.println("Found fingerprint sensor!");
+  } else if (pressed(BTN_DELETE)) {
+    while (pressed(BTN_DELETE)) {}
+    deleteFinger();
     lcd.clear();
-    lcd.print(" Module Found");
-    delay(2000);
-    }
-    else
-    {
-    Serial.println("Did not find fingerprint sensor :(");
-    lcd.clear();
-    lcd.print("Module Not Found");
-    lcd.setCursor(0,1);
-    lcd.print("Check Connections");
-    while (1);
-    }
-    
-    if (! rtc.begin())
-    Serial.println("Couldn't find RTC");
-    
-    // rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-    
-    if (rtc.lostPower())
-    {
-    Serial.println("RTC is NOT running!");
-    // following line sets the RTC to the date & time this sketch was compiled
-    rtc.adjust(DateTime(2024, 4, 3, 8, 0, 0));
-    // This line sets the RTC with an explicit date & time, for example to set
-    // June 7, 2018 at 11am you would call:
-    // rtc.adjust(DateTime(2018, 6, 7, 11, 0, 0));
-    }
-    lcd.setCursor(0,0);
-    lcd.print(" Press Match to ");
-    lcd.setCursor(0,1);
-    lcd.print(" Start System");
-    delay(3000);
-    
-    user1=EEPROM.read(1000);
-    user2=EEPROM.read(1001);
-    user3=EEPROM.read(1002);
-    user4=EEPROM.read(1003);
-    user5=EEPROM.read(1004);
-    lcd.clear();
-    digitalWrite(indFinger, HIGH);
- 
-}
- 
-void loop()
-{
-now = rtc.now();
-lcd.setCursor(0,0);
-lcd.print("Time: ");
-lcd.print(now.hour(), DEC);
-lcd.print(':');
-lcd.print(now.minute(), DEC);
-lcd.print(':');
-lcd.print(now.second(), DEC);
-lcd.print(" ");
-lcd.setCursor(0,1);
-lcd.print("Date: ");
-lcd.print(now.day(), DEC);
-lcd.print('/');
-lcd.print(now.month(), DEC);
-lcd.print('/');
-lcd.print(now.year(), DEC);
-lcd.print(" ");
-delay(500);
-int result=getFingerprintIDez();
-if(result>0)
-{
-digitalWrite(indFinger, LOW);
-digitalWrite(buzzer, HIGH);
-delay(100);
-digitalWrite(buzzer, LOW);
-lcd.clear();
-lcd.print("ID:");
-lcd.print(result);
-lcd.setCursor(0,1);
-lcd.print("Please Wait....");
-delay(1000);
-attendance(result);
-lcd.clear();
-lcd.print("Attendance ");
-lcd.setCursor(0,1);
-lcd.print("Registered");
-delay(1000);
-digitalWrite(indFinger, HIGH);
-return;
-}
-checkKeys();
-delay(300);
-}
- 
-// dmyyhms - 7 bytes
-void attendance(int id)
-{
-int user=0,eepLoc=0;
-if(id == 1)
-{
-eepLoc=0;
-user=user1++;
-}
-else if(id == 2)
-{
-eepLoc=210;
-user=user2++;
-}
-else if(id == 3)
-{
-eepLoc=420;
-user=user3++;
-}
-else if(id == 4)
-{
-eepLoc=630;
-user=user4++;
-}
-else if(id == 5)
-{
-eepLoc=0;
-user=user5++;
-}
-else if(id == 6)
-{
-eepLoc=840;
-user=user5++;
-}
-else if(id == 7)
-{
-eepLoc=1050;
-user=user7++;
-}
-else if(id == 8)
-{
-eepLoc=1260;
-user=user8++;
-}
-else if(id == 9)
-{
-eepLoc=1470;
-user=user9++;
-}
-else if(id == 10)
-{
-eepLoc=1680;
-user=user8++;
-}
-/*else if(id == 5) // fifth user
-{
-eepLoc=840;
-user=user5++;
-}*/
-else
-return;
- 
-int eepIndex=(user*7)+eepLoc;
-EEPROM.write(eepIndex++, now.hour());
-EEPROM.write(eepIndex++, now.minute());
-EEPROM.write(eepIndex++, now.second());
-EEPROM.write(eepIndex++, now.day());
-EEPROM.write(eepIndex++, now.month());
-EEPROM.write(eepIndex++, now.year()>>8 );
-EEPROM.write(eepIndex++, now.year());
- 
-EEPROM.write(1000,user1);
-EEPROM.write(1001,user2);
-EEPROM.write(1002,user3);
-EEPROM.write(1003,user4);
-// EEPROM.write(4,user5); // figth user
-}
- 
-void checkKeys()
-{
-if(digitalRead(register_back) == 0)
-{
-lcd.clear();
-lcd.print("Please Wait");
-delay(1000);
-while(digitalRead(register_back) == 0);
-Enroll();
-}
- 
-else if(digitalRead(delete_ok) == 0)
-{
-lcd.clear();
-lcd.print("Please Wait");
-delay(1000);
-delet();
-}
-}
- 
-void Enroll()
-{
-int count=1;
-lcd.clear();
-lcd.print("Enter Finger ID:");
- 
-while(1)
-{
-lcd.setCursor(0,1);
-lcd.print(count);
-if(digitalRead(forward) == 0)
-{
-count++;
-if(count>records)
-count=1;
-delay(500);
-}
- 
-else if(digitalRead(reverse) == 0)
-{
-count--;
-if(count<1)
-count=records;
-delay(500);
-}
-else if(digitalRead(delete_ok) == 0)
-{
-id=count;
-getFingerprintEnroll();
-for(int i=0;i<records;i++)
-{
-if(EEPROM.read(i) != 0xff)
-{
-EEPROM.write(i, id);
-break;
-}
-}
-return;
-}
- 
-else if(digitalRead(register_back) == 0)
-{
-return;
-}
-}
-}
- 
-void delet()
-{
-int count=1;
-lcd.clear();
-lcd.print("Enter Finger ID");
- 
-while(1)
-{
-lcd.setCursor(0,1);
-lcd.print(count);
-if(digitalRead(forward) == 0)
-{
-count++;
-if(count>records)
-count=1;
-delay(500);
-}
- 
-else if(digitalRead(reverse) == 0)
-{
-count--;
-if(count<1)
-count=records;
-delay(500);
-}
-else if(digitalRead(delete_ok) == 0)
-{
-id=count;
-deleteFingerprint(id);
-for(int i=0;i<records;i++)
-{
-if(EEPROM.read(i) == id)
-{
-EEPROM.write(i, 0xff);
-break;
-}
-}
-return;
-}
- 
-else if(digitalRead(register_back) == 0)
-{
-return;
-}
-}
-}
- 
-uint8_t getFingerprintEnroll()
-{
-int p = -1;
-lcd.clear();
-lcd.print("finger ID:");
-lcd.print(id);
-lcd.setCursor(0,1);
-lcd.print("Place Finger");
-delay(2000);
-while (p != FINGERPRINT_OK)
-{
-p = finger.getImage();
-switch (p)
-{
-case FINGERPRINT_OK:
-Serial.println("Image taken");
-lcd.clear();
-lcd.print("Image taken");
-break;
-case FINGERPRINT_NOFINGER:
-Serial.println("No Finger");
-lcd.clear();
-lcd.print("No Finger Found");
-break;
-case FINGERPRINT_PACKETRECIEVEERR:
-Serial.println("Communication error");
-lcd.clear();
-lcd.print("Comm Error");
-break;
-case FINGERPRINT_IMAGEFAIL:
-Serial.println("Imaging error");
-lcd.clear();
-lcd.print("Imaging Error");
-break;
-default:
-Serial.println("Unknown error");
-lcd.clear();
-lcd.print("Unknown Error");
-break;
-}
-}
- 
-// OK success!
- 
-p = finger.image2Tz(1);
-switch (p) {
-case FINGERPRINT_OK:
-Serial.println("Image converted");
-lcd.clear();
-lcd.print("Image converted");
-break;
-case FINGERPRINT_IMAGEMESS:
-Serial.println("Image too messy");
-lcd.clear();
-lcd.print("Image too messy");
-return p;
-case FINGERPRINT_PACKETRECIEVEERR:
-Serial.println("Communication error");
-lcd.clear();
-lcd.print("Comm Error");
-return p;
-case FINGERPRINT_FEATUREFAIL:
-Serial.println("Could not find fingerprint features");
-lcd.clear();
-lcd.print("Feature Not Found");
-return p;
-case FINGERPRINT_INVALIDIMAGE:
-Serial.println("Could not find fingerprint features");
-lcd.clear();
-lcd.print("Feature Not Found");
-return p;
-default:
-Serial.println("Unknown error");
-lcd.clear();
-lcd.print("Unknown Error");
-return p;
-}
- 
-Serial.println("Remove finger");
-lcd.clear();
-lcd.print("Remove Finger");
-delay(2000);
-p = 0;
-while (p != FINGERPRINT_NOFINGER) {
-p = finger.getImage();
-}
-Serial.print("ID "); Serial.println(id);
-p = -1;
-Serial.println("Place same finger again");
-lcd.clear();
-lcd.print("Place Finger");
-lcd.setCursor(0,1);
-lcd.print(" Again");
-while (p != FINGERPRINT_OK) {
-p = finger.getImage();
-switch (p) {
-case FINGERPRINT_OK:
-Serial.println("Image taken");
-break;
-case FINGERPRINT_NOFINGER:
-Serial.print(".");
-break;
-case FINGERPRINT_PACKETRECIEVEERR:
-Serial.println("Communication error");
-break;
-case FINGERPRINT_IMAGEFAIL:
-Serial.println("Imaging error");
-break;
-default:
-Serial.println("Unknown error");
-return;
-}
-}
- 
-// OK success!
- 
-p = finger.image2Tz(2);
-switch (p) {
-case FINGERPRINT_OK:
-Serial.println("Image converted");
-break;
-case FINGERPRINT_IMAGEMESS:
-Serial.println("Image too messy");
-return p;
-case FINGERPRINT_PACKETRECIEVEERR:
-Serial.println("Communication error");
-return p;
-case FINGERPRINT_FEATUREFAIL:
-Serial.println("Could not find fingerprint features");
-return p;
-case FINGERPRINT_INVALIDIMAGE:
-Serial.println("Could not find fingerprint features");
-return p;
-default:
-Serial.println("Unknown error");
-return p;
-}
- 
-// OK converted!
-Serial.print("Creating model for #"); Serial.println(id);
- 
-p = finger.createModel();
-if (p == FINGERPRINT_OK) {
-Serial.println("Prints matched!");
-} else if (p == FINGERPRINT_PACKETRECIEVEERR) {
-Serial.println("Communication error");
-return p;
-} else if (p == FINGERPRINT_ENROLLMISMATCH) {
-Serial.println("Fingerprints did not match");
-return p;
-} else {
-Serial.println("Unknown error");
-return p;
-}
- 
-Serial.print("ID "); Serial.println(id);
-p = finger.storeModel(id);
-if (p == FINGERPRINT_OK) {
-Serial.println("Stored!");
-lcd.clear();
-lcd.print(" Finger Stored!");
-delay(2000);
-} else if (p == FINGERPRINT_PACKETRECIEVEERR) {
-Serial.println("Communication error");
-return p;
-} else if (p == FINGERPRINT_BADLOCATION) {
-Serial.println("Could not store in that location");
-return p;
-} else if (p == FINGERPRINT_FLASHERR) {
-Serial.println("Error writing to flash");
-return p;
-}
-else {
-Serial.println("Unknown error");
-return p;
-}
-}
- 
-int getFingerprintIDez()
-{
-uint8_t p = finger.getImage();
- 
-if (p != FINGERPRINT_OK)
-return -1;
- 
-p = finger.image2Tz();
-if (p != FINGERPRINT_OK)
-return -1;
- 
-p = finger.fingerFastSearch();
-if (p != FINGERPRINT_OK)
-{
-lcd.clear();
-lcd.print("Finger Not Found");
-lcd.setCursor(0,1);
-lcd.print("Try Later");
-delay(2000);
-return -1;
-}
-// found a match!
-Serial.print("Found ID #");
-Serial.print(finger.fingerID);
-return finger.fingerID;
-}
- 
-uint8_t deleteFingerprint(uint8_t id)
-{
-uint8_t p = -1;
-lcd.clear();
-lcd.print("Please wait");
-p = finger.deleteModel(id);
-if (p == FINGERPRINT_OK)
-{
-Serial.println("Deleted!");
-lcd.clear();
-lcd.print("Finger Deleted");
-lcd.setCursor(0,1);
-lcd.print("Successfully");
-delay(1000);
-}
- 
-else
-{
-Serial.print("Something Wrong");
-lcd.clear();
-lcd.print("Something Wrong");
-lcd.setCursor(0,1);
-lcd.print("Try Again Later");
-delay(2000);
-return p;
-}
-}
- 
-void download(int eepIndex)
-{
- 
-if(EEPROM.read(eepIndex) != 0xff)
-{
-Serial.print("T->");
-if(EEPROM.read(eepIndex)<10)
-Serial.print('0');
-Serial.print(EEPROM.read(eepIndex++));
-Serial.print(':');
-if(EEPROM.read(eepIndex)<10)
-Serial.print('0');
-Serial.print(EEPROM.read(eepIndex++));
-Serial.print(':');
-if(EEPROM.read(eepIndex)<10)
-Serial.print('0');
-Serial.print(EEPROM.read(eepIndex++));
-Serial.print(" D->");
-if(EEPROM.read(eepIndex)<10)
-Serial.print('0');
-Serial.print(EEPROM.read(eepIndex++));
-Serial.print('/');
-if(EEPROM.read(eepIndex)<10)
-Serial.print('0');
-Serial.print(EEPROM.read(eepIndex++));
-Serial.print('/');
-Serial.print(EEPROM.read(eepIndex++)<<8 | EEPROM.read(eepIndex++));
-}
-else
-{
-Serial.print("---------------------------");
-}
- 
-Serial.print(" ");
+  }
+
+  delay(200);
 }
